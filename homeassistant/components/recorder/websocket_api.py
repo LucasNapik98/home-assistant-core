@@ -1,16 +1,19 @@
 """The Recorder websocket API."""
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime as dt
 import logging
 from typing import Any, Literal, cast
 
 import probatio
 
+from homeassistant.auth.models import User
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.components.websocket_api import messages
 from homeassistant.core import HomeAssistant, callback, valid_entity_id
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.json import json_bytes
 from homeassistant.helpers.recorder import get_instance
@@ -158,6 +161,21 @@ def async_setup(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_validate_statistics)
 
 
+@callback
+def _async_get_statistic_read_check(user: User) -> Callable[[str], bool] | None:
+    """Return a check for statistics the user may read, None if they may read all."""
+    if user.is_admin or user.permissions.access_all_entities(POLICY_READ):
+        return None
+    check_entity = user.permissions.check_entity
+
+    def can_read(statistic_id: str) -> bool:
+        """Return if the user may read the statistic."""
+        # External statistics don't belong to an entity the user could read
+        return valid_entity_id(statistic_id) and check_entity(statistic_id, POLICY_READ)
+
+    return can_read
+
+
 def _ws_get_statistic_during_period(
     hass: HomeAssistant,
     msg_id: int,
@@ -198,6 +216,11 @@ async def ws_get_statistic_during_period(
         raise HomeAssistantError
     if "offset" in msg and "duration" not in msg:
         raise HomeAssistantError
+
+    if (
+        can_read := _async_get_statistic_read_check(connection.user)
+    ) is not None and not can_read(msg["statistic_id"]):
+        raise Unauthorized(user_id=connection.user.id, permission=POLICY_READ)
 
     start_time, end_time = resolve_period(cast(StatisticPeriod, msg))
 
@@ -269,6 +292,17 @@ async def ws_handle_get_statistics_during_period(
 
     if (types := msg.get("types")) is None:
         types = {"change", "last_reset", "max", "mean", "min", "state", "sum"}
+
+    statistic_ids = set(msg["statistic_ids"])
+    if (can_read := _async_get_statistic_read_check(connection.user)) is not None:
+        statistic_ids = {
+            statistic_id for statistic_id in statistic_ids if can_read(statistic_id)
+        }
+        # An empty set would fetch every statistic
+        if not statistic_ids:
+            connection.send_result(msg["id"], {})
+            return
+
     connection.send_message(
         await get_instance(hass).async_add_executor_job(
             _ws_get_statistics_during_period,
@@ -276,7 +310,7 @@ async def ws_handle_get_statistics_during_period(
             msg["id"],
             start_time,
             end_time,
-            set(msg["statistic_ids"]),
+            statistic_ids,
             msg.get("period"),
             msg.get("units"),
             types,
@@ -330,6 +364,16 @@ async def ws_handle_list_statistic_ids(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
 ) -> None:
     """Fetch a list of available statistic_id."""
+    if (can_read := _async_get_statistic_read_check(connection.user)) is not None:
+        statistic_ids = await get_instance(hass).async_add_executor_job(
+            list_statistic_ids, hass, None, msg.get("statistic_type")
+        )
+        connection.send_result(
+            msg["id"],
+            [item for item in statistic_ids if can_read(item["statistic_id"])],
+        )
+        return
+
     connection.send_message(
         await get_instance(hass).async_add_executor_job(
             _ws_get_list_statistic_ids,
@@ -369,6 +413,12 @@ async def ws_validate_statistics(
         validate_statistics,
         hass,
     )
+    if (can_read := _async_get_statistic_read_check(connection.user)) is not None:
+        validation_issues = {
+            statistic_id: issues
+            for statistic_id, issues in validation_issues.items()
+            if can_read(statistic_id)
+        }
     connection.send_result(msg["id"], validation_issues)
 
 
@@ -382,6 +432,8 @@ async def ws_update_statistics_issues(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Update statistics issues."""
+    if _async_get_statistic_read_check(connection.user) is not None:
+        raise Unauthorized(user_id=connection.user.id)
     instance = get_instance(hass)
     await instance.async_add_executor_job(
         update_statistics_issues,
@@ -466,6 +518,8 @@ async def ws_get_statistics_metadata(
     statistic_ids = msg.get("statistic_ids")
     statistic_ids_set_or_none = set(statistic_ids) if statistic_ids else None
     metadata = await async_list_statistic_ids(hass, statistic_ids_set_or_none)
+    if (can_read := _async_get_statistic_read_check(connection.user)) is not None:
+        metadata = [item for item in metadata if can_read(item["statistic_id"])]
     connection.send_result(msg["id"], metadata)
 
 
