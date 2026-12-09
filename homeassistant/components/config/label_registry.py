@@ -11,6 +11,7 @@ from homeassistant.helpers import config_validation as cv, label_registry as lr
 from homeassistant.helpers.label_registry import LabelEntry
 
 from .const import SUPPORTED_LABEL_THEME_COLORS
+from .registry_visibility import async_get_visible_registry_ids
 
 
 @callback
@@ -34,9 +35,14 @@ def websocket_list_labels(
 ) -> None:
     """Handle list labels command."""
     registry = lr.async_get(hass)
+    visible = async_get_visible_registry_ids(hass, connection.user)
     connection.send_result(
         msg["id"],
-        [_entry_dict(entry) for entry in registry.async_list_labels()],
+        [
+            _entry_dict(entry)
+            for entry in registry.async_list_labels()
+            if visible is None or entry.label_id in visible.label_ids
+        ],
     )
 
 

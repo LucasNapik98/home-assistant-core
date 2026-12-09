@@ -10,6 +10,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers.floor_registry import FloorEntry
 
+from .registry_visibility import async_get_visible_registry_ids
+
 
 @callback
 def async_setup(hass: HomeAssistant) -> bool:
@@ -33,9 +35,14 @@ def websocket_list_floors(
 ) -> None:
     """Handle list floors command."""
     registry = fr.async_get(hass)
+    visible = async_get_visible_registry_ids(hass, connection.user)
     connection.send_result(
         msg["id"],
-        [_entry_dict(entry) for entry in registry.async_list_floors()],
+        [
+            _entry_dict(entry)
+            for entry in registry.async_list_floors()
+            if visible is None or entry.floor_id in visible.floor_ids
+        ],
     )
 
 

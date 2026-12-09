@@ -9,6 +9,8 @@ from homeassistant.components.websocket_api import ActiveConnection
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import category_registry as cr, config_validation as cv
 
+from .registry_visibility import async_get_visible_registry_ids
+
 
 @callback
 def async_setup(hass: HomeAssistant) -> bool:
@@ -32,11 +34,13 @@ def websocket_list_categories(
 ) -> None:
     """Handle list categories command."""
     category_registry = cr.async_get(hass)
+    visible = async_get_visible_registry_ids(hass, connection.user)
     connection.send_result(
         msg["id"],
         [
             _entry_dict(entry)
             for entry in category_registry.async_list_categories(scope=msg["scope"])
+            if visible is None or entry.category_id in visible.category_ids
         ],
     )
 
