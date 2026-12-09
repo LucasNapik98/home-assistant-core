@@ -816,6 +816,11 @@ def handle_slugify(
     connection.send_result(msg["id"], {"slug": slugify(msg["text"])})
 
 
+def _can_read_all_entities(user: User) -> bool:
+    """Return if the user may read every entity, as templates and conditions can."""
+    return user.is_admin or user.permissions.access_all_entities(POLICY_READ)
+
+
 @lru_cache
 def _cached_template(template_str: str, hass: HomeAssistant) -> template.Template:
     """Return a cached template."""
@@ -838,6 +843,12 @@ async def handle_render_template(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Handle render_template command."""
+    if not _can_read_all_entities(connection.user):
+        connection.send_error(
+            msg["id"], const.ERR_UNAUTHORIZED, "Rendering templates is not allowed"
+        )
+        return
+
     template_str = msg["template"]
     report_errors: bool = msg["report_errors"]
     if report_errors:
@@ -1256,6 +1267,14 @@ async def handle_subscribe_condition(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Handle subscribe condition command."""
+    if not _can_read_all_entities(connection.user):
+        connection.send_error(
+            msg["id"],
+            const.ERR_UNAUTHORIZED,
+            "Subscribing to conditions is not allowed",
+        )
+        return
+
     try:
         condition_config = await async_validate_condition_config(hass, msg["condition"])
         condition = await async_condition_from_config(hass, condition_config)

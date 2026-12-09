@@ -1837,3 +1837,67 @@ async def test_provider_initialization_is_not_swallowed_when_cancelled(
         await auth.auth_manager_from_config(
             mock_hass, [{"type": "insecure_example", "users": []}], []
         )
+
+
+async def test_create_group_validates_policy(hass: HomeAssistant) -> None:
+    """Test groups can only be created with a valid policy."""
+    manager = await auth.auth_manager_from_config(hass, [], [])
+
+    with pytest.raises(ValueError, match="Invalid policy"):
+        await manager.async_create_group("Guest", {"unknown": True})
+
+    group = await manager.async_create_group(
+        "Guest", {"entities": {"floor_ids": {"upstairs": {"read": True}}}}
+    )
+    assert group in await manager.async_get_groups()
+
+    with pytest.raises(ValueError, match="Invalid policy"):
+        await manager.async_update_group(group, policy={"entities": False})
+
+
+async def test_update_and_remove_group_fire_user_updated(hass: HomeAssistant) -> None:
+    """Test changing a group fires a user updated event for each member."""
+    manager = await auth.auth_manager_from_config(hass, [], [])
+    group = await manager.async_create_group("Guest", {})
+    member = await manager.async_create_user("Member", group_ids=[group.id])
+    await manager.async_create_user("Other")
+    events = async_capture_events(hass, EVENT_USER_UPDATED)
+
+    await manager.async_update_group(group, policy={"entities": True})
+    await hass.async_block_till_done()
+    assert [event.data for event in events] == [{"user_id": member.id}]
+    assert member.permissions.check_entity("light.kitchen", "control") is True
+
+    await manager.async_remove_group(group)
+    await hass.async_block_till_done()
+    assert [event.data for event in events] == [{"user_id": member.id}] * 2
+    assert member.groups == []
+    assert await manager.async_get_group(group.id) is None
+
+
+async def test_is_last_admin(hass: HomeAssistant) -> None:
+    """Test finding the last active admin when there is no owner."""
+    manager = await auth.auth_manager_from_config(hass, [], [])
+    former_owner = await manager.async_create_user("Former owner")
+    former_owner.is_owner = False
+    admin = await manager.async_create_user("Admin", group_ids=[GROUP_ID_ADMIN])
+    # System users don't count as a remaining admin
+    await manager.async_create_system_user("Supervisor", group_ids=[GROUP_ID_ADMIN])
+    assert await manager.async_is_last_admin(admin) is True
+    assert await manager.async_is_last_admin(former_owner) is False
+
+    other = await manager.async_create_user("Other", group_ids=[GROUP_ID_ADMIN])
+    assert await manager.async_is_last_admin(admin) is False
+
+    await manager.async_deactivate_user(other)
+    assert await manager.async_is_last_admin(admin) is True
+
+
+async def test_is_last_admin_with_owner(hass: HomeAssistant) -> None:
+    """Test the owner counts as a remaining admin."""
+    manager = await auth.auth_manager_from_config(hass, [], [])
+    owner = await manager.async_create_user("Owner")
+    admin = await manager.async_create_user("Admin", group_ids=[GROUP_ID_ADMIN])
+    assert owner.is_owner
+
+    assert await manager.async_is_last_admin(admin) is False

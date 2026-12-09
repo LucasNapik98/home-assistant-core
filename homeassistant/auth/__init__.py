@@ -10,6 +10,7 @@ import time
 from typing import Any, cast, override
 
 import jwt
+import probatio
 
 from homeassistant.core import (
     CALLBACK_TYPE,
@@ -25,12 +26,14 @@ from homeassistant.data_entry_flow import (
     UnknownHandler,
 )
 from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.helpers.typing import UNDEFINED, UndefinedType
 from homeassistant.util import dt as dt_util
 
 from . import auth_store, jwt_wrapper, models
 from .const import ACCESS_TOKEN_EXPIRATION, GROUP_ID_ADMIN, REFRESH_TOKEN_EXPIRATION
 from .mfa_modules import MultiFactorAuthModule, auth_mfa_module_from_config
 from .models import AuthFlowContext, AuthFlowResult
+from .permissions import POLICY_SCHEMA, PolicyType
 from .providers import AuthProvider, LoginFlow, auth_provider_from_config
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +45,14 @@ EVENT_USER_REMOVED = "user_removed"
 type _MfaModuleDict = dict[str, MultiFactorAuthModule]
 type _ProviderKey = tuple[str, str | None]
 type _ProviderDict = dict[_ProviderKey, AuthProvider]
+
+
+def _validate_policy(policy: PolicyType) -> PolicyType:
+    """Validate a group policy, raising ValueError when it is invalid."""
+    try:
+        return cast(PolicyType, POLICY_SCHEMA(policy))
+    except probatio.Invalid as err:
+        raise ValueError(f"Invalid policy: {err}") from err
 
 
 class InvalidAuthError(Exception):
@@ -251,6 +262,69 @@ class AuthManager:
     async def async_get_group(self, group_id: str) -> models.Group | None:
         """Retrieve all groups."""
         return await self._store.async_get_group(group_id)
+
+    async def async_get_groups(self) -> list[models.Group]:
+        """Retrieve all groups."""
+        return await self._store.async_get_groups()
+
+    async def async_create_group(
+        self,
+        name: str,
+        policy: PolicyType,
+        *,
+        group_id: str | None = None,
+        icon: str | None = None,
+        description: str | None = None,
+    ) -> models.Group:
+        """Create a custom group.
+
+        Raises ValueError for an invalid policy or a reserved or taken ID.
+        """
+        return await self._store.async_create_group(
+            name,
+            _validate_policy(policy),
+            group_id=group_id,
+            icon=icon,
+            description=description,
+        )
+
+    async def async_update_group(
+        self,
+        group: models.Group,
+        *,
+        name: str | None = None,
+        policy: PolicyType | None = None,
+        icon: str | UndefinedType | None = UNDEFINED,
+        description: str | UndefinedType | None = UNDEFINED,
+    ) -> None:
+        """Update a custom group."""
+        members = await self._store.async_update_group(
+            group,
+            name=name,
+            policy=None if policy is None else _validate_policy(policy),
+            icon=icon,
+            description=description,
+        )
+        self._async_fire_users_updated(members)
+
+    async def async_remove_group(self, group: models.Group) -> None:
+        """Remove a custom group and take it off its members."""
+        members = await self._store.async_remove_group(group)
+        self._async_fire_users_updated(members)
+
+    @callback
+    def _async_fire_users_updated(self, users: list[models.User]) -> None:
+        """Fire a user updated event for each user."""
+        for user in users:
+            self.hass.bus.async_fire(EVENT_USER_UPDATED, {"user_id": user.id})
+
+    async def async_is_last_admin(self, user: models.User) -> bool:
+        """Return if the user is the only active admin left."""
+        return user.is_admin and not any(
+            other.is_admin
+            for other in await self.async_get_users()
+            if other.id != user.id and other.is_active and not other.system_generated
+        )
 
     async def async_get_user_by_credentials(
         self, credentials: models.Credentials

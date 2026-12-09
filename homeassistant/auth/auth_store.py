@@ -9,15 +9,21 @@ from typing import Any
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.helpers.storage import Store
-from homeassistant.util import dt as dt_util
+from homeassistant.helpers.typing import UNDEFINED, UndefinedType
+from homeassistant.util import dt as dt_util, slugify
 
 from . import models
 from .const import (
     ACCESS_TOKEN_EXPIRATION,
     GROUP_ID_ADMIN,
     GROUP_ID_READ_ONLY,
+    GROUP_ID_RESERVED_PREFIX,
     GROUP_ID_USER,
     REFRESH_TOKEN_EXPIRATION,
 )
@@ -26,6 +32,8 @@ from .permissions.models import PermissionLookup
 from .permissions.types import PolicyType
 
 STORAGE_VERSION = 1
+# Minor version 2 adds icon and description to custom groups.
+STORAGE_VERSION_MINOR = 2
 STORAGE_KEY = "auth"
 GROUP_NAME_ADMIN = "Administrators"
 GROUP_NAME_USER = "Users"
@@ -63,7 +71,12 @@ class AuthStore:
         self._groups: dict[str, models.Group] = None  # type: ignore[assignment]
         self._perm_lookup: PermissionLookup = None  # type: ignore[assignment]
         self._store = Store[dict[str, list[dict[str, Any]]]](
-            hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True
+            hass,
+            STORAGE_VERSION,
+            STORAGE_KEY,
+            private=True,
+            atomic_writes=True,
+            minor_version=STORAGE_VERSION_MINOR,
         )
         self._token_id_to_user_id: dict[str, str] = {}
         self._usage_save_timer: asyncio.TimerHandle | None = None
@@ -75,6 +88,95 @@ class AuthStore:
     async def async_get_group(self, group_id: str) -> models.Group | None:
         """Retrieve all users."""
         return self._groups.get(group_id)
+
+    async def async_create_group(
+        self,
+        name: str,
+        policy: PolicyType,
+        *,
+        group_id: str | None = None,
+        icon: str | None = None,
+        description: str | None = None,
+    ) -> models.Group:
+        """Create a custom group."""
+        if group_id is None:
+            group_id = self._async_generate_group_id(name)
+        elif group_id.startswith(GROUP_ID_RESERVED_PREFIX):
+            raise ValueError(f"Group ID {group_id} is reserved")
+        elif group_id in self._groups:
+            raise ValueError(f"Group ID {group_id} already exists")
+
+        group = models.Group(
+            id=group_id,
+            name=name,
+            policy=policy,
+            icon=icon,
+            description=description,
+        )
+        self._groups[group.id] = group
+        self._async_schedule_save()
+        return group
+
+    async def async_update_group(
+        self,
+        group: models.Group,
+        *,
+        name: str | None = None,
+        policy: PolicyType | None = None,
+        icon: str | UndefinedType | None = UNDEFINED,
+        description: str | UndefinedType | None = UNDEFINED,
+    ) -> list[models.User]:
+        """Update a custom group and return its members."""
+        if group.system_generated:
+            raise ValueError("Unable to update system groups")
+
+        if name is not None:
+            group.name = name
+        if policy is not None:
+            group.policy = policy
+        if icon is not UNDEFINED:
+            group.icon = icon
+        if description is not UNDEFINED:
+            group.description = description
+
+        members = self._async_group_members(group)
+        # Groups are edited in place, so members must drop their cached permissions
+        for user in members:
+            user.invalidate_cache()
+        self._async_schedule_save()
+        return members
+
+    async def async_remove_group(self, group: models.Group) -> list[models.User]:
+        """Remove a custom group, take it off its members and return them."""
+        if group.system_generated:
+            raise ValueError("Unable to remove system groups")
+
+        del self._groups[group.id]
+        members = self._async_group_members(group)
+        for user in members:
+            user.groups = [grp for grp in user.groups if grp.id != group.id]
+        self._async_schedule_save()
+        return members
+
+    @callback
+    def _async_group_members(self, group: models.Group) -> list[models.User]:
+        """Return the users that are a member of a group."""
+        return [
+            user
+            for user in self._users.values()
+            if any(grp.id == group.id for grp in user.groups)
+        ]
+
+    @callback
+    def _async_generate_group_id(self, name: str) -> str:
+        """Generate a free group ID from a name."""
+        base = slugify(name) or "group"
+        group_id = base
+        suffix = 2
+        while group_id in self._groups:
+            group_id = f"{base}_{suffix}"
+            suffix += 1
+        return group_id
 
     async def async_get_users(self) -> list[models.User]:
         """Retrieve all users."""
@@ -359,7 +461,7 @@ class AuthStore:
         ent_reg = er.async_get(self.hass)
         data = await self._store.async_load()
 
-        perm_lookup = PermissionLookup(ent_reg, dev_reg)
+        perm_lookup = PermissionLookup(ent_reg, dev_reg, ar.async_get(self.hass))
         self._perm_lookup = perm_lookup
 
         if data is None or not isinstance(data, dict):
@@ -386,6 +488,8 @@ class AuthStore:
 
         for group_dict in data.get("groups", []):
             policy: PolicyType | None = None
+            icon: str | None = None
+            description: str | None = None
 
             if group_dict["id"] == GROUP_ID_ADMIN:
                 has_admin_group = True
@@ -412,6 +516,8 @@ class AuthStore:
                 name = group_dict["name"]
                 policy = group_dict.get("policy")
                 system_generated = False
+                icon = group_dict.get("icon")
+                description = group_dict.get("description")
 
             # We don't want groups without a policy that are not system groups
             # This is part of migrating from state 1
@@ -424,6 +530,8 @@ class AuthStore:
                 name=name,
                 policy=policy,
                 system_generated=system_generated,
+                icon=icon,
+                description=description,
             )
 
         # If there are no groups, add all existing users to the admin group.
@@ -458,7 +566,14 @@ class AuthStore:
                 # This is part of migrating from state 1
                 if group_id == group_without_policy:
                     group_id = GROUP_ID_ADMIN
-                user_groups.append(groups[group_id])
+                if (group := groups.get(group_id)) is None:
+                    getLogger(__name__).warning(
+                        "Ignoring unknown group %s of user %s",
+                        group_id,
+                        user_dict["id"],
+                    )
+                    continue
+                user_groups.append(group)
 
             # This is part of migrating from state 2
             if not user_dict["system_generated"] and migrate_users_to_admin_group:
@@ -585,7 +700,10 @@ class AuthStore:
             }
 
             if not group.system_generated:
+                # Always written so that older versions can still load the group
                 g_dict["policy"] = group.policy
+                g_dict["icon"] = group.icon
+                g_dict["description"] = group.description
 
             groups.append(g_dict)
 

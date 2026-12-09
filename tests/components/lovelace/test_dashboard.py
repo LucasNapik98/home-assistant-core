@@ -887,3 +887,82 @@ async def test_legacy_yaml_mode_ignored(
     response = await client.receive_json()
     assert response["success"]
     assert response["result"] == {"resource_mode": "storage"}
+
+
+async def test_dashboard_require_admin_enforced(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_read_only_access_token: str,
+) -> None:
+    """Test non-admins can't load or list dashboards that require an admin."""
+    assert await async_setup_component(hass, DOMAIN, {})
+    admin_client = await hass_ws_client(hass)
+    for url_path, require_admin in (
+        ("admin-dashboard", True),
+        ("open-dashboard", False),
+    ):
+        await admin_client.send_json_auto_id(
+            {
+                "type": "lovelace/dashboards/create",
+                "url_path": url_path,
+                "title": url_path,
+                "require_admin": require_admin,
+            }
+        )
+        assert (await admin_client.receive_json())["success"]
+
+    client = await hass_ws_client(hass, hass_read_only_access_token)
+
+    await client.send_json_auto_id({"type": "lovelace/dashboards/list"})
+    response = await client.receive_json()
+    assert response["success"]
+    assert [item["url_path"] for item in response["result"]] == ["open-dashboard"]
+
+    await client.send_json_auto_id(
+        {"type": "lovelace/config", "url_path": "admin-dashboard"}
+    )
+    response = await client.receive_json()
+    assert not response["success"]
+    assert response["error"]["code"] == "unauthorized"
+
+    await client.send_json_auto_id(
+        {"type": "lovelace/config", "url_path": "open-dashboard"}
+    )
+    response = await client.receive_json()
+    assert not response["success"]
+    assert response["error"]["code"] == "config_not_found"
+
+    await admin_client.send_json_auto_id({"type": "lovelace/dashboards/list"})
+    response = await admin_client.receive_json()
+    assert [item["url_path"] for item in response["result"]] == [
+        "admin-dashboard",
+        "open-dashboard",
+    ]
+
+    await admin_client.send_json_auto_id(
+        {"type": "lovelace/config", "url_path": "admin-dashboard"}
+    )
+    response = await admin_client.receive_json()
+    assert response["error"]["code"] == "config_not_found"
+
+
+async def test_dashboard_force_admin_only(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_access_token: str,
+    hass_read_only_access_token: str,
+) -> None:
+    """Test only admins can force a dashboard to reload from disk."""
+    assert await async_setup_component(hass, DOMAIN, {})
+    admin_client = await hass_ws_client(hass, hass_access_token)
+    client = await hass_ws_client(hass, hass_read_only_access_token)
+
+    with patch.object(
+        dashboard.LovelaceStorage, "async_json", return_value={}
+    ) as mock_json:
+        await admin_client.send_json_auto_id({"type": "lovelace/config", "force": True})
+        assert (await admin_client.receive_json())["success"]
+        await client.send_json_auto_id({"type": "lovelace/config", "force": True})
+        assert (await client.receive_json())["success"]
+
+    assert [call.args for call in mock_json.call_args_list] == [(True,), (False,)]

@@ -16,6 +16,7 @@ from nacl.secret import SecretBox
 import probatio
 from probatio.humanize import humanize_error
 
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import (
     camera,
     cloud,
@@ -413,6 +414,15 @@ async def webhook_render_template(
     hass: HomeAssistant, config_entry: ConfigEntry, data: dict[str, Any]
 ) -> Response:
     """Handle a render template webhook."""
+    user = await hass.auth.async_get_user(config_entry.data[CONF_USER_ID])
+    if user is None or not (
+        user.is_admin or user.permissions.access_all_entities(POLICY_READ)
+    ):
+        return webhook_response(
+            {key: {"error": "Rendering templates is not allowed"} for key in data},
+            registration=config_entry.data,
+        )
+
     resp = {}
     for key, item in data.items():
         try:

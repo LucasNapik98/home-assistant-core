@@ -393,3 +393,189 @@ async def test_set_expiry_date(
 
     store.async_set_expiry(token, enable_expiry=True)
     assert token.expire_at is not None
+
+
+GUEST_POLICY = {"entities": {"label_ids": {"guest": {"read": True}}}}
+
+
+async def test_create_group(hass: HomeAssistant) -> None:
+    """Test creating custom groups generates free IDs from the name."""
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+
+    group = await store.async_create_group(
+        "Guest", GUEST_POLICY, icon="mdi:account-clock", description="Visitors"
+    )
+    assert group.id == "guest"
+    assert group.name == "Guest"
+    assert group.policy == GUEST_POLICY
+    assert group.icon == "mdi:account-clock"
+    assert group.description == "Visitors"
+    assert not group.system_generated
+    assert await store.async_get_group("guest") is group
+
+    second = await store.async_create_group("Guest", {})
+    assert second.id == "guest_2"
+
+    named = await store.async_create_group("Tablet", {}, group_id="wall-tablet")
+    assert named.id == "wall-tablet"
+
+
+@pytest.mark.parametrize(
+    "group_id",
+    [
+        pytest.param("system-admin", id="existing_system_group"),
+        pytest.param("system-new", id="reserved_prefix"),
+        pytest.param("guest", id="taken"),
+    ],
+)
+async def test_create_group_invalid_id(hass: HomeAssistant, group_id: str) -> None:
+    """Test custom groups can't take reserved or existing IDs."""
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+    await store.async_create_group("Guest", {})
+
+    with pytest.raises(ValueError):
+        await store.async_create_group("Other", {}, group_id=group_id)
+
+
+async def test_update_group_invalidates_members(hass: HomeAssistant) -> None:
+    """Test updating a group in place drops its members' cached permissions."""
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+    group = await store.async_create_group("Guest", {}, icon="mdi:account")
+    member = await store.async_create_user(
+        "Member", is_active=True, group_ids=["guest"]
+    )
+    other = await store.async_create_user("Other", is_active=True)
+
+    assert member.permissions.check_entity("light.kitchen", "read") is False
+
+    members = await store.async_update_group(
+        group,
+        name="Visitor",
+        policy={"entities": {"entity_ids": {"light.kitchen": True}}},
+        description="Visitors",
+    )
+    assert members == [member]
+    assert other not in members
+    assert group.name == "Visitor"
+    assert group.icon == "mdi:account"
+    assert group.description == "Visitors"
+    assert member.permissions.check_entity("light.kitchen", "read") is True
+
+    await store.async_update_group(group, icon=None)
+    assert group.icon is None
+
+
+async def test_remove_group_takes_it_off_members(hass: HomeAssistant) -> None:
+    """Test removing a group removes it from users and their permissions."""
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+    group = await store.async_create_group("Guest", {"entities": True})
+    member = await store.async_create_user(
+        "Member", is_active=True, group_ids=["guest", auth_store.GROUP_ID_READ_ONLY]
+    )
+    assert member.permissions.check_entity("light.kitchen", "control") is True
+
+    assert await store.async_remove_group(group) == [member]
+    assert await store.async_get_group("guest") is None
+    assert [grp.id for grp in member.groups] == [auth_store.GROUP_ID_READ_ONLY]
+    assert member.permissions.check_entity("light.kitchen", "control") is False
+
+
+@pytest.mark.parametrize(
+    "group_id",
+    [
+        auth_store.GROUP_ID_ADMIN,
+        auth_store.GROUP_ID_USER,
+        auth_store.GROUP_ID_READ_ONLY,
+    ],
+)
+async def test_system_groups_protected(hass: HomeAssistant, group_id: str) -> None:
+    """Test system groups can't be updated or removed."""
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+    group = await store.async_get_group(group_id)
+
+    with pytest.raises(ValueError):
+        await store.async_update_group(group, name="Renamed")
+    with pytest.raises(ValueError):
+        await store.async_remove_group(group)
+
+
+async def test_custom_group_round_trip(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    """Test custom groups are saved with their policy and loaded again."""
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+    await store.async_create_group(
+        "Guest", GUEST_POLICY, icon="mdi:account-clock", description="Visitors"
+    )
+    await store.async_create_group("Empty", {})
+    await store.async_create_user("Guest user", group_ids=["guest", "empty"])
+
+    data = store._data_to_save()
+    assert data["groups"][3:] == [
+        {
+            "id": "guest",
+            "name": "Guest",
+            "policy": GUEST_POLICY,
+            "icon": "mdi:account-clock",
+            "description": "Visitors",
+        },
+        # An empty policy is still written, older versions drop groups without one
+        {
+            "id": "empty",
+            "name": "Empty",
+            "policy": {},
+            "icon": None,
+            "description": None,
+        },
+    ]
+
+    hass_storage[auth_store.STORAGE_KEY] = {
+        "version": auth_store.STORAGE_VERSION,
+        "minor_version": auth_store.STORAGE_VERSION_MINOR,
+        "data": data,
+    }
+    loaded = auth_store.AuthStore(hass)
+    await loaded.async_load()
+    group = await loaded.async_get_group("guest")
+    assert group.policy == GUEST_POLICY
+    assert group.icon == "mdi:account-clock"
+    assert group.description == "Visitors"
+    assert (await loaded.async_get_group("empty")).policy == {}
+    (user,) = await loaded.async_get_users()
+    assert [grp.id for grp in user.groups] == ["guest", "empty"]
+
+
+async def test_loading_user_with_unknown_group(
+    hass: HomeAssistant, hass_storage: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a user referencing a group that doesn't exist still loads."""
+    hass_storage[auth_store.STORAGE_KEY] = {
+        "version": 1,
+        "data": {
+            "credentials": [],
+            "users": [
+                {
+                    "id": "user-id",
+                    "group_ids": [auth_store.GROUP_ID_READ_ONLY, "removed-group"],
+                    "is_active": True,
+                    "is_owner": False,
+                    "name": "Guest",
+                    "system_generated": False,
+                }
+            ],
+            "groups": [{"id": auth_store.GROUP_ID_READ_ONLY, "name": "Read Only"}],
+            "refresh_tokens": [],
+        },
+    }
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+
+    user = await store.async_get_user("user-id")
+    assert [grp.id for grp in user.groups] == [auth_store.GROUP_ID_READ_ONLY]
+    assert "Ignoring unknown group removed-group of user user-id" in caplog.text

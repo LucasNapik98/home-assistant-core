@@ -3,6 +3,7 @@
 import probatio
 import pytest
 from pytest_homeassistant.common import (
+    MockConfigEntry,
     RegistryEntryWithDefaults,
     mock_device_registry,
     mock_registry,
@@ -14,6 +15,13 @@ from homeassistant.auth.permissions.entities import (
 )
 from homeassistant.auth.permissions.models import PermissionLookup
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+    floor_registry as fr,
+    label_registry as lr,
+)
 from homeassistant.helpers.device_registry import ChildDeviceEntry, DeviceEntry
 
 
@@ -324,3 +332,178 @@ def test_entities_areas_device_without_effective_area(hass: HomeAssistant) -> No
         policy, PermissionLookup(entity_registry, device_registry)
     )
     assert compiled("light.kitchen", "read") is False
+
+
+@pytest.fixture
+def perm_lookup(
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    area_registry: ar.AreaRegistry,
+) -> PermissionLookup:
+    """Return a permission lookup backed by the real registries."""
+    return PermissionLookup(entity_registry, device_registry, area_registry)
+
+
+@pytest.fixture
+def config_entry(hass: HomeAssistant) -> MockConfigEntry:
+    """Return a config entry to attach devices to."""
+    entry = MockConfigEntry(domain="test")
+    entry.add_to_hass(hass)
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("entity_area", "device_area", "expected"),
+    [
+        pytest.param("kitchen", None, True, id="entity_area_without_device_area"),
+        pytest.param("kitchen", "garage", True, id="entity_area_overrides_device"),
+        pytest.param(None, "kitchen", True, id="inherits_device_area"),
+        pytest.param("garage", "kitchen", False, id="entity_area_elsewhere"),
+    ],
+)
+def test_entities_areas_effective_area(
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    area_registry: ar.AreaRegistry,
+    perm_lookup: PermissionLookup,
+    config_entry: MockConfigEntry,
+    entity_area: str | None,
+    device_area: str | None,
+    expected: bool,
+) -> None:
+    """Test area policy uses the entity's own area before the device's area."""
+    area_registry.async_create("Kitchen")
+    area_registry.async_create("Garage")
+    device = device_registry.async_get_or_create(
+        config_entry_id=config_entry.entry_id, identifiers={("test", "1")}
+    )
+    device_registry.async_update_device(device.id, area_id=device_area)
+    entry = entity_registry.async_get_or_create(
+        "light", "test", "1", device_id=device.id, original_name="Lamp"
+    )
+    entity_registry.async_update_entity(entry.entity_id, area_id=entity_area)
+
+    policy = {"area_ids": {"kitchen": {"read": True}}}
+    ENTITY_POLICY_SCHEMA(policy)
+    compiled = compile_entities(policy, perm_lookup)
+    assert compiled(entry.entity_id, "read") is expected
+
+
+def test_entities_areas_entity_without_device(
+    entity_registry: er.EntityRegistry,
+    area_registry: ar.AreaRegistry,
+    perm_lookup: PermissionLookup,
+) -> None:
+    """Test area policy matches an entity that has no device."""
+    area_registry.async_create("Kitchen")
+    entry = entity_registry.async_get_or_create("light", "test", "1")
+    entity_registry.async_update_entity(entry.entity_id, area_id="kitchen")
+
+    policy = {"area_ids": {"kitchen": {"read": True}}}
+    compiled = compile_entities(policy, perm_lookup)
+    assert compiled(entry.entity_id, "read") is True
+    assert compiled(entry.entity_id, "control") is False
+
+
+def test_entities_floors(
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    area_registry: ar.AreaRegistry,
+    floor_registry: fr.FloorRegistry,
+    perm_lookup: PermissionLookup,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Test floor policy matches the floor of the effective area."""
+    floor_registry.async_create("Upstairs")
+    floor_registry.async_create("Downstairs")
+    area_registry.async_create("Bedroom", floor_id="upstairs")
+    area_registry.async_create("Kitchen", floor_id="downstairs")
+    area_registry.async_create("Attic")
+    device = device_registry.async_get_or_create(
+        config_entry_id=config_entry.entry_id, identifiers={("test", "1")}
+    )
+    device_registry.async_update_device(device.id, area_id="bedroom")
+    upstairs = entity_registry.async_get_or_create(
+        "light", "test", "1", device_id=device.id
+    )
+    downstairs = entity_registry.async_get_or_create("light", "test", "2")
+    entity_registry.async_update_entity(downstairs.entity_id, area_id="kitchen")
+    no_floor = entity_registry.async_get_or_create("light", "test", "3")
+    entity_registry.async_update_entity(no_floor.entity_id, area_id="attic")
+    no_area = entity_registry.async_get_or_create("light", "test", "4")
+
+    policy = {"floor_ids": {"upstairs": {"read": True, "control": True}}}
+    ENTITY_POLICY_SCHEMA(policy)
+    compiled = compile_entities(policy, perm_lookup)
+    assert compiled(upstairs.entity_id, "control") is True
+    assert compiled(downstairs.entity_id, "read") is False
+    assert compiled(no_floor.entity_id, "read") is False
+    assert compiled(no_area.entity_id, "read") is False
+    assert compiled("light.not_registered", "read") is False
+
+
+def test_entities_labels(
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    label_registry: lr.LabelRegistry,
+    perm_lookup: PermissionLookup,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Test label policy matches entity and device labels and merges them."""
+    for name in ("Guest read", "Guest control", "Full", "Other"):
+        label_registry.async_create(name)
+    device = device_registry.async_get_or_create(
+        config_entry_id=config_entry.entry_id, identifiers={("test", "1")}
+    )
+    device_registry.async_update_device(device.id, labels={"guest_control"})
+    on_device = entity_registry.async_get_or_create(
+        "light", "test", "1", device_id=device.id
+    )
+    both = entity_registry.async_get_or_create("light", "test", "2")
+    entity_registry.async_update_entity(
+        both.entity_id, labels={"guest_read", "guest_control"}
+    )
+    read_only = entity_registry.async_get_or_create("light", "test", "3")
+    entity_registry.async_update_entity(read_only.entity_id, labels={"guest_read"})
+    unlabelled = entity_registry.async_get_or_create("light", "test", "4")
+    full = entity_registry.async_get_or_create("light", "test", "5")
+    entity_registry.async_update_entity(full.entity_id, labels={"full", "other"})
+
+    policy = {
+        "label_ids": {
+            "guest_read": {"read": True},
+            "guest_control": {"control": True},
+            "full": True,
+        }
+    }
+    ENTITY_POLICY_SCHEMA(policy)
+    compiled = compile_entities(policy, perm_lookup)
+    assert compiled(on_device.entity_id, "control") is True
+    assert compiled(on_device.entity_id, "read") is False
+    assert compiled(both.entity_id, "read") is True
+    assert compiled(both.entity_id, "control") is True
+    assert compiled(read_only.entity_id, "read") is True
+    assert compiled(read_only.entity_id, "control") is False
+    assert compiled(unlabelled.entity_id, "read") is False
+    assert compiled(full.entity_id, "edit") is True
+    assert compiled("light.not_registered", "read") is False
+
+
+def test_entities_area_registry_fallback(
+    hass: HomeAssistant,
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    area_registry: ar.AreaRegistry,
+    floor_registry: fr.FloorRegistry,
+) -> None:
+    """Test floor lookup works when the lookup was built without an area registry."""
+    floor_registry.async_create("Upstairs")
+    area_registry.async_create("Bedroom", floor_id="upstairs")
+    entry = entity_registry.async_get_or_create("light", "test", "1")
+    entity_registry.async_update_entity(entry.entity_id, area_id="bedroom")
+
+    compiled = compile_entities(
+        {"floor_ids": {"upstairs": True}},
+        PermissionLookup(entity_registry, device_registry),
+    )
+    assert compiled(entry.entity_id, "read") is True

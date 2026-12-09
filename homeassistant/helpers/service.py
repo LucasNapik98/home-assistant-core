@@ -379,11 +379,14 @@ async def async_extract_entities[_EntityT: Entity](
 ) -> list[_EntityT]:
     """Extract a list of entity objects from a service call.
 
-    Will convert group entity ids to the entity ids it represents.
+    Will convert group entity ids to the entity ids it represents. When the call
+    was made by a user, it only returns entities the user may control and raises
+    Unauthorized if the call targets one they may not.
     """
     data_ent_id = service_call.data.get(TargetKey.ENTITY_ID)
 
     target_selection = target_helpers.TargetSelection(service_call.data)
+    entity_perms = await _async_get_entity_perms(service_call)
 
     if data_ent_id == ENTITY_MATCH_ALL:
         excluded = target_helpers.async_extract_excluded_entity_ids(
@@ -392,13 +395,24 @@ async def async_extract_entities[_EntityT: Entity](
         return [
             entity
             for entity in entities
-            if entity.available and entity.entity_id not in excluded
+            if entity.available
+            and entity.entity_id not in excluded
+            and (entity_perms is None or entity_perms(entity.entity_id, POLICY_CONTROL))
         ]
 
     referenced = target_helpers.async_extract_referenced_entity_ids(
         service_call.hass, target_selection, expand_group
     )
     combined = referenced.referenced | referenced.indirectly_referenced
+
+    if entity_perms is not None:
+        for entity_id in combined:
+            if not entity_perms(entity_id, POLICY_CONTROL):
+                raise Unauthorized(
+                    context=service_call.context,
+                    entity_id=entity_id,
+                    permission=POLICY_CONTROL,
+                )
 
     found = []
 
@@ -416,6 +430,20 @@ async def async_extract_entities[_EntityT: Entity](
     referenced.log_missing(referenced.referenced & combined, _LOGGER)
 
     return found
+
+
+async def _async_get_entity_perms(
+    call: ServiceCall,
+) -> Callable[[str, str], bool] | None:
+    """Return the entity permission check for the calling user, None if unlimited."""
+    if not call.context.user_id:
+        return None
+    user = await call.hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context)
+    if user.is_admin or user.permissions.access_all_entities(POLICY_CONTROL):
+        return None
+    return user.permissions.check_entity
 
 
 async def async_extract_entity_ids(

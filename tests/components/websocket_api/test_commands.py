@@ -3432,7 +3432,7 @@ async def test_subscribe_condition_non_admin(
     hass_admin_user: MockUser,
 ) -> None:
     """Test subscribing to a condition does not require admin."""
-    hass_admin_user.groups = []
+    hass_admin_user.groups = [await hass.auth.async_get_group("system-users")]
     hass.states.async_set("hello.world", "paulus")
 
     await websocket_client.send_json_auto_id(
@@ -6231,3 +6231,62 @@ async def test_execute_script_unloads_script(
         assert msg["success"] == expect_success
 
     script_mock.return_value.async_unload.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(
+            {"type": "render_template", "template": "{{ states.light.secret }}"},
+            id="render_template",
+        ),
+        pytest.param(
+            {
+                "type": "subscribe_condition",
+                "condition": {
+                    "condition": "template",
+                    "value_template": "{{ is_state('light.secret', 'on') }}",
+                },
+            },
+            id="subscribe_condition",
+        ),
+    ],
+)
+async def test_templates_denied_without_full_read(
+    hass: HomeAssistant,
+    websocket_client: MockHAClientWebSocket,
+    hass_admin_user: MockUser,
+    message: dict[str, Any],
+) -> None:
+    """Test users who can't read every entity can't render templates or conditions."""
+    hass.states.async_set("light.secret", "on")
+    hass_admin_user.groups = [
+        await hass.auth.async_create_group(
+            "Restricted", {"entities": {"entity_ids": {"light.kitchen": True}}}
+        )
+    ]
+
+    await websocket_client.send_json_auto_id(message)
+
+    msg = await websocket_client.receive_json()
+    assert not msg["success"]
+    assert msg["error"]["code"] == const.ERR_UNAUTHORIZED
+
+
+async def test_render_template_allowed_for_read_only(
+    hass: HomeAssistant,
+    websocket_client: MockHAClientWebSocket,
+    hass_admin_user: MockUser,
+) -> None:
+    """Test users who can read every entity can still render templates."""
+    hass.states.async_set("light.test", "on")
+    hass_admin_user.groups = [await hass.auth.async_get_group("system-read-only")]
+
+    await websocket_client.send_json_auto_id(
+        {"type": "render_template", "template": "{{ states('light.test') }}"}
+    )
+
+    msg = await websocket_client.receive_json()
+    assert msg["success"]
+    msg = await websocket_client.receive_json()
+    assert msg["event"]["result"] == "on"
