@@ -180,6 +180,7 @@ class StatisticsConfigFlowHandler(SchemaConfigFlowHandler, domain=DOMAIN):
         websocket_api.async_register_command(hass, ws_start_preview)
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command(
     {
         probatio.Required("type"): "statistics/start_preview",

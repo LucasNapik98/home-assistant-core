@@ -252,6 +252,7 @@ PREVIEW_ERRORS = {
 }
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command(
     {
         probatio.Required("type"): "history_stats/start_preview",

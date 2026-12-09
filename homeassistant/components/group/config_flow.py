@@ -425,6 +425,7 @@ def _async_hide_members(
         registry.async_update_entity(entity_id, hidden_by=hidden_by)
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command(
     {
         probatio.Required("type"): "group/start_preview",
