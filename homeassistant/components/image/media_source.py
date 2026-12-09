@@ -27,6 +27,7 @@ class ImageMediaSource(MediaSource):
     """Provide images as media sources."""
 
     name: str = "Image"
+    entity_identifiers = True
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize ImageMediaSource."""

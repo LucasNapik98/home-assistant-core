@@ -20,7 +20,7 @@ from homeassistant.util.hass_dict import HassKey
 from homeassistant.util.ulid import secure_ulid_now
 
 from .const import DATA_COMPONENT, DOMAIN, StreamType
-from .helper import get_camera_from_entity_id
+from .helper import check_camera_read, get_camera_from_entity_id
 
 if TYPE_CHECKING:
     from . import Camera
@@ -228,6 +228,7 @@ def require_webrtc_support(
         ) -> None:
             """Validate that the camera supports WebRTC."""
             entity_id = msg["entity_id"]
+            check_camera_read(connection.user, entity_id)
             camera = get_camera_from_entity_id(hass, entity_id)
             if StreamType.WEB_RTC not in (
                 stream_types := camera.camera_capabilities.frontend_stream_types
