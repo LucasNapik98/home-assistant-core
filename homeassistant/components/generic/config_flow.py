@@ -548,6 +548,7 @@ class CameraImagePreview(HomeAssistantView):
         return web.Response(body=image.content, content_type=image.content_type)
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command(
     {
         probatio.Required("type"): "generic_camera/start_preview",
