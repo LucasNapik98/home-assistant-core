@@ -3,6 +3,9 @@
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
+from homeassistant.auth.models import User
+from homeassistant.auth.permissions import entity_permission_check
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR_DOMAIN,
     NON_NUMERIC_DEVICE_CLASSES,
@@ -44,6 +47,20 @@ from .const import (
     LOGBOOK_ENTRY_NAME,
 )
 from .models import LogbookConfig
+
+
+@callback
+def async_get_entity_read_filter(
+    hass: HomeAssistant, user: User
+) -> Callable[[str], bool] | None:
+    """Return a thread safe check for readable entities, None if all are readable.
+
+    Entities created after this is called are not readable through it.
+    """
+    if (check := entity_permission_check(user, POLICY_READ)) is None:
+        return None
+    candidates = set(hass.states.async_entity_ids()) | set(er.async_get(hass).entities)
+    return frozenset(filter(check, candidates)).__contains__
 
 
 def async_filter_entities(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:

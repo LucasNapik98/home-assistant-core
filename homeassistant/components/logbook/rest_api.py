@@ -8,7 +8,7 @@ from typing import Any
 from aiohttp import web
 import probatio
 
-from homeassistant.components.http import KEY_HASS, HomeAssistantView
+from homeassistant.components.http import KEY_HASS, KEY_HASS_USER, HomeAssistantView
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.filters import Filters
 from homeassistant.core import HomeAssistant, callback
@@ -17,7 +17,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
-from .helpers import async_determine_event_types
+from .helpers import async_determine_event_types, async_get_entity_read_filter
 from .processor import EventProcessor
 
 
@@ -103,6 +103,7 @@ class LogbookView(HomeAssistantView):
             context_id,
             timestamp=False,
             include_entity_name=True,
+            entity_filter=async_get_entity_read_filter(hass, request[KEY_HASS_USER]),
         )
 
         def json_events() -> web.Response:

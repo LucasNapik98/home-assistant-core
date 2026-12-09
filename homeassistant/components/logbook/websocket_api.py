@@ -23,6 +23,7 @@ from .const import DOMAIN
 from .helpers import (
     async_determine_event_types,
     async_filter_entities,
+    async_get_entity_read_filter,
     async_subscribe_events,
 )
 from .models import LogbookConfig, async_event_to_row
@@ -300,6 +301,7 @@ async def ws_event_stream(
         timestamp=True,
         include_entity_name=False,
         for_live_stream=will_go_live,
+        entity_filter=async_get_entity_read_filter(hass, connection.user),
     )
 
     if end_time and end_time <= utc_now:
@@ -507,6 +509,7 @@ async def ws_get_events(
         context_id,
         timestamp=True,
         include_entity_name=False,
+        entity_filter=async_get_entity_read_filter(hass, connection.user),
     )
 
     connection.send_message(

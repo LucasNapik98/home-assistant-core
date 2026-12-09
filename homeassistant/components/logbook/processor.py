@@ -1,6 +1,6 @@
 """Event parser and human readable log generator."""
 
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime as dt
 import logging
@@ -96,6 +96,19 @@ from .queries.common import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Context fields that describe the entity which caused an entry
+_ENTITY_CONTEXT_KEYS = (
+    CONTEXT_DOMAIN,
+    CONTEXT_ENTITY_ID,
+    CONTEXT_ENTITY_ID_NAME,
+    CONTEXT_EVENT_TYPE,
+    CONTEXT_MESSAGE,
+    CONTEXT_NAME,
+    CONTEXT_SERVICE,
+    CONTEXT_SOURCE,
+    CONTEXT_STATE,
+)
+
 # Bound for the parent-context user-id cache — only needs to bridge the
 # historical→live handoff, so the in-flight set is realistically ~tens with
 # peak bursts of ~100. Ceiling bounds memory in pathological cases.
@@ -131,6 +144,8 @@ class LogbookRun:
 class EventProcessor:
     """Stream into logbook format."""
 
+    entity_filter: Callable[[str], bool] | None = None
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -142,8 +157,12 @@ class EventProcessor:
         include_entity_name: bool = True,
         for_live_stream: bool = False,
         action_calls: bool = False,
+        entity_filter: Callable[[str], bool] | None = None,
     ) -> None:
-        """Init the event stream."""
+        """Init the event stream.
+
+        With entity_filter, only entries about entities that pass it are returned.
+        """
         assert not (context_id and (entity_ids or device_ids)), (
             "can't pass in both context_id and (entity_ids or device_ids)"
         )
@@ -157,6 +176,7 @@ class EventProcessor:
         self.device_ids = device_ids
         self.context_id = context_id
         self.action_calls = action_calls
+        self.entity_filter = entity_filter
         logbook_config: LogbookConfig = hass.data[DOMAIN]
         self.filters: Filters | None = logbook_config.sqlalchemy_filter
         self.logbook_run = LogbookRun(
@@ -282,16 +302,38 @@ class EventProcessor:
         query_parent_user_ids: dict[bytes, bytes] | None = None,
     ) -> list[dict[str, Any]]:
         """Humanify rows."""
-        return list(
-            _humanify(
-                self.hass,
-                rows,
-                self.ent_reg,
-                self.logbook_run,
-                self.context_augmenter,
-                query_parent_user_ids,
-            )
+        entries = _humanify(
+            self.hass,
+            rows,
+            self.ent_reg,
+            self.logbook_run,
+            self.context_augmenter,
+            query_parent_user_ids,
         )
+        if self.entity_filter is None:
+            return list(entries)
+        return _filter_entries(entries, self.entity_filter)
+
+
+def _filter_entries(
+    entries: Iterable[dict[str, Any]], entity_filter: Callable[[str], bool]
+) -> list[dict[str, Any]]:
+    """Keep entries about entities that pass the filter, without hidden context.
+
+    Entries without an entity, like action calls, are left out.
+    """
+    filtered = []
+    for entry in entries:
+        entity_id = entry.get(LOGBOOK_ENTRY_ENTITY_ID)
+        if not isinstance(entity_id, str) or not entity_filter(entity_id):
+            continue
+        if (context_entity_id := entry.get(CONTEXT_ENTITY_ID)) is not None and (
+            not entity_filter(context_entity_id)
+        ):
+            for key in _ENTITY_CONTEXT_KEYS:
+                entry.pop(key, None)
+        filtered.append(entry)
+    return filtered
 
 
 def _exposed_state_attributes(
