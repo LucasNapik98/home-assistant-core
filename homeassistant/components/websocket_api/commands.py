@@ -53,6 +53,7 @@ from homeassistant.helpers.condition import (
     async_subscribe_platform_events as async_subscribe_condition_platform_events,
     async_validate_condition_config,
 )
+from homeassistant.helpers.entity_registry import EVENT_ENTITY_REGISTRY_UPDATED
 from homeassistant.helpers.entityfilter import (
     INCLUDE_EXCLUDE_BASE_FILTER_SCHEMA,
     convert_include_exclude_filter,
@@ -166,7 +167,7 @@ def _forward_events_check_permissions(
     message_id_as_bytes: bytes,
     event: Event,
 ) -> None:
-    """Forward state changed events to websocket."""
+    """Forward events about an entity the user may read to websocket."""
     # We have to lookup the permissions again because the user might have
     # changed since the subscription was created.
     permissions = user.permissions
@@ -212,7 +213,7 @@ def handle_subscribe_events(
 
     message_id_as_bytes = str(msg["id"]).encode()
 
-    if event_type == EVENT_STATE_CHANGED:
+    if event_type in (EVENT_STATE_CHANGED, EVENT_ENTITY_REGISTRY_UPDATED):
         forward_events = partial(
             _forward_events_check_permissions,
             connection.send_message,

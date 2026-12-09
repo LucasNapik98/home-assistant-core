@@ -1,11 +1,13 @@
 """HTTP views to interact with the entity registry."""
 
+from collections.abc import Callable
 import logging
 from typing import Any
 
 import probatio
 
 from homeassistant import config_entries
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.components.websocket_api import ERR_NOT_FOUND, require_admin
 from homeassistant.core import HomeAssistant, callback
@@ -20,6 +22,8 @@ from homeassistant.helpers.entityfilter import (
 )
 from homeassistant.helpers.json import json_dumps
 from homeassistant.helpers.typing import Undefined
+
+from .registry_visibility import async_user_is_restricted
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,6 +44,26 @@ def async_setup(hass: HomeAssistant) -> bool:
     return True
 
 
+@callback
+def _async_get_read_check(
+    connection: websocket_api.ActiveConnection,
+) -> Callable[[str], bool] | None:
+    """Return a check for entities the user may read, None if they may read all."""
+    if not async_user_is_restricted(user := connection.user):
+        return None
+    check_entity = user.permissions.check_entity
+    return lambda entity_id: check_entity(entity_id, POLICY_READ)
+
+
+def _combine_filters(
+    can_read: Callable[[str], bool], entity_filter: Callable[[str], bool] | None
+) -> Callable[[str], bool]:
+    """Return a filter for entities that pass both filters."""
+    if entity_filter is None:
+        return can_read
+    return lambda entity_id: can_read(entity_id) and entity_filter(entity_id)
+
+
 @websocket_api.websocket_command(
     {probatio.Required("type"): "config/entity_registry/list"}
 )
@@ -51,6 +75,7 @@ def websocket_list_entities(
 ) -> None:
     """Handle list registry entries command."""
     registry = er.async_get(hass)
+    can_read = _async_get_read_check(connection)
     # Build start of response message
     msg_json_prefix = (
         f'{{"id":{msg["id"]},"type": "{websocket_api.TYPE_RESULT}",'
@@ -62,6 +87,7 @@ def websocket_list_entities(
             entry.partial_json_repr
             for entry in registry.entities.values()
             if entry.partial_json_repr is not None
+            and (can_read is None or can_read(entry.entity_id))
         ]
     )
     msg_json = b"".join((msg_json_prefix, inner, b"]}"))
@@ -89,6 +115,8 @@ def websocket_list_entities_for_display(
     entity_ids = set(msg.get("entity_ids", [])) or None
     _filter = convert_include_exclude_filter(msg)
     entity_filter = None if _filter.empty_filter else _filter.get_filter()
+    if (can_read := _async_get_read_check(connection)) is not None:
+        entity_filter = _combine_filters(can_read, entity_filter)
     # Build start of response message
     msg_json_prefix = (
         f'{{"id":{msg["id"]},"type":"{websocket_api.TYPE_RESULT}","success":true,'
@@ -136,8 +164,11 @@ def websocket_get_entity(
     Async friendly.
     """
     registry = er.async_get(hass)
+    can_read = _async_get_read_check(connection)
 
-    if (entry := registry.entities.get(msg["entity_id"])) is None:
+    if (entry := registry.entities.get(msg["entity_id"])) is None or (
+        can_read is not None and not can_read(entry.entity_id)
+    ):
         connection.send_message(
             websocket_api.error_message(msg["id"], ERR_NOT_FOUND, "Entity not found")
         )
@@ -167,10 +198,14 @@ def websocket_get_entities(
     registry = er.async_get(hass)
 
     entity_ids = msg["entity_ids"]
+    can_read = _async_get_read_check(connection)
     entries: dict[str, dict[str, Any] | None] = {}
     for entity_id in entity_ids:
         entry = registry.entities.get(entity_id)
-        entries[entity_id] = entry.extended_dict if entry else None
+        if entry is None or (can_read is not None and not can_read(entity_id)):
+            entries[entity_id] = None
+        else:
+            entries[entity_id] = entry.extended_dict
 
     connection.send_message(websocket_api.result_message(msg["id"], entries))
 
@@ -377,8 +412,11 @@ def websocket_get_automatic_entity_ids(
     overrides: dict[str, dict[str, str | None]] = msg.get("overrides", {})
     automatic_entity_ids: dict[str, str | None] = {}
     reserved_entity_ids: set[str] = set()
+    can_read = _async_get_read_check(connection)
     for entity_id in entity_ids:
-        if not (entry := registry.entities.get(entity_id)):
+        if not (entry := registry.entities.get(entity_id)) or (
+            can_read is not None and not can_read(entity_id)
+        ):
             automatic_entity_ids[entity_id] = None
             continue
         entity_overrides = overrides.get(entity_id, {})

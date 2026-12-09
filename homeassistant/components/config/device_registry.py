@@ -14,6 +14,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, label_registry as lr
 from homeassistant.helpers.device_registry import DeviceEntryDisabler
 
+from .registry_visibility import async_get_visible_registry_ids
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -51,6 +53,7 @@ def websocket_list_composite_splits(
     entry.
     """
     registry = dr.async_get(hass)
+    visible = async_get_visible_registry_ids(hass, connection.user)
     connection.send_result(
         msg["id"],
         {
@@ -67,6 +70,8 @@ def websocket_list_composite_splits(
                 ),
             }
             for composite_id, devices in registry._devices.get_composite_splits().items()  # noqa: SLF001
+            if visible is None
+            or any(device.id in visible.device_ids for device in devices)
         },
     )
 
@@ -84,6 +89,7 @@ def websocket_list_devices(
 ) -> None:
     """Handle list devices command."""
     registry = dr.async_get(hass)
+    visible = async_get_visible_registry_ids(hass, connection.user)
     # Build start of response message
     msg_json_prefix = (
         f'{{"id":{msg["id"]},"type": "{websocket_api.TYPE_RESULT}",'
@@ -95,6 +101,7 @@ def websocket_list_devices(
             entry.json_repr
             for entry in chain(registry.devices, registry.child_devices)
             if entry.json_repr is not None
+            and (visible is None or entry.id in visible.device_ids)
         ]
     )
     msg_json = b"".join((msg_json_prefix, inner, b"]}"))
@@ -121,8 +128,11 @@ def websocket_list_linked_devices(
     """
     registry = dr.async_get(hass)
     device_id = msg["device_id"]
+    visible = async_get_visible_registry_ids(hass, connection.user)
 
-    if (device := registry.async_get(device_id)) is None:
+    if (device := registry.async_get(device_id)) is None or (
+        visible is not None and device_id not in visible.device_ids
+    ):
         connection.send_error(
             msg["id"], websocket_api.ERR_NOT_FOUND, "Device not found"
         )
@@ -141,7 +151,7 @@ def websocket_list_linked_devices(
             identifiers=device.identifiers,
             connections=device.connections,
         )
-        if entry.id != device_id
+        if entry.id != device_id and (visible is None or entry.id in visible.device_ids)
     ]
 
     connection.send_result(msg["id"], {"linked_devices": linked_devices})

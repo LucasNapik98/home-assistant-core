@@ -8,6 +8,8 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry as ar, label_registry as lr
 
+from .registry_visibility import async_get_visible_registry_ids
+
 
 @callback
 def async_setup(hass: HomeAssistant) -> bool:
@@ -31,9 +33,14 @@ def websocket_list_areas(
 ) -> None:
     """Handle list areas command."""
     registry = ar.async_get(hass)
+    visible = async_get_visible_registry_ids(hass, connection.user)
     connection.send_result(
         msg["id"],
-        [entry.json_fragment for entry in registry.async_list_areas()],
+        [
+            entry.json_fragment
+            for entry in registry.async_list_areas()
+            if visible is None or entry.id in visible.area_ids
+        ],
     )
 
 
