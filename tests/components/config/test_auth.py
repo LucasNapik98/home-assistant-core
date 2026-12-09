@@ -1,5 +1,8 @@
 """Test config entries API."""
 
+from typing import Any
+from unittest.mock import patch
+
 import pytest
 from pytest_homeassistant.common import CLIENT_ID, MockGroup, MockUser
 from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerator
@@ -7,6 +10,8 @@ from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerat
 from homeassistant.auth import models as auth_models
 from homeassistant.components.config import auth as auth_config
 from homeassistant.core import HomeAssistant
+
+GUEST_POLICY = {"entities": {"label_ids": {"guest": {"read": True}}}}
 
 
 @pytest.fixture(autouse=True)
@@ -476,3 +481,266 @@ async def test_deactivate_system_generated(
     result = await client.receive_json()
     assert not result["success"], result
     assert result["error"]["code"] == "cannot_modify_system_generated"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"type": "config/auth/role/list"},
+        {"type": "config/auth/role/create", "name": "Guest"},
+        {"type": "config/auth/role/update", "role_id": "guest", "name": "Visitor"},
+        {"type": "config/auth/role/delete", "role_id": "guest"},
+    ],
+)
+async def test_role_commands_require_admin(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_read_only_access_token: str,
+    message: dict[str, Any],
+) -> None:
+    """Test role commands require an admin."""
+    await hass.auth.async_create_group("Guest", {})
+    client = await hass_ws_client(hass, hass_read_only_access_token)
+
+    await client.send_json_auto_id(message)
+
+    result = await client.receive_json()
+    assert not result["success"], result
+    assert result["error"]["code"] == "unauthorized"
+    assert (await hass.auth.async_get_group("guest")).name == "Guest"
+
+
+async def test_role_list(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_admin_user: MockUser
+) -> None:
+    """Test listing roles includes built-in and custom roles with member counts."""
+    group = await hass.auth.async_create_group(
+        "Guest", GUEST_POLICY, icon="mdi:account-clock", description="Visitors"
+    )
+    MockUser(name="Guest user", groups=[group]).add_to_hass(hass)
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id({"type": "config/auth/role/list"})
+
+    result = await client.receive_json()
+    assert result["success"], result
+    roles = {role["id"]: role for role in result["result"]}
+    assert roles["guest"] == {
+        "id": "guest",
+        "name": "Guest",
+        "icon": "mdi:account-clock",
+        "description": "Visitors",
+        "policy": GUEST_POLICY,
+        "system_generated": False,
+        "user_count": 1,
+    }
+    assert roles["system-admin"]["system_generated"] is True
+    assert roles["system-admin"]["user_count"] == 1
+    assert roles["system-read-only"]["policy"] == {"entities": {"all": {"read": True}}}
+
+
+async def test_role_create(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_admin_user: MockUser
+) -> None:
+    """Test creating roles."""
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id(
+        {
+            "type": "config/auth/role/create",
+            "name": "Guest",
+            "policy": GUEST_POLICY,
+            "icon": "mdi:account-clock",
+        }
+    )
+    result = await client.receive_json()
+    assert result["success"], result
+    assert result["result"]["role"] == {
+        "id": "guest",
+        "name": "Guest",
+        "icon": "mdi:account-clock",
+        "description": None,
+        "policy": GUEST_POLICY,
+        "system_generated": False,
+        "user_count": 0,
+    }
+
+    await client.send_json_auto_id(
+        {"type": "config/auth/role/create", "name": "Tablet", "role_id": "tablet-1"}
+    )
+    result = await client.receive_json()
+    assert result["success"], result
+    assert result["result"]["role"]["id"] == "tablet-1"
+    assert (await hass.auth.async_get_group("tablet-1")).policy == {}
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param({"role_id": "system-guest"}, id="reserved_id"),
+        pytest.param({"role_id": "system-admin"}, id="system_id"),
+        pytest.param({"policy": {"entities": False}}, id="invalid_policy"),
+        pytest.param({"policy": {"unknown": True}}, id="unknown_category"),
+    ],
+)
+async def test_role_create_invalid(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_admin_user: MockUser,
+    message: dict[str, Any],
+) -> None:
+    """Test roles can't take reserved IDs or invalid policies."""
+    client = await hass_ws_client(hass)
+    groups_before = await hass.auth.async_get_groups()
+
+    await client.send_json_auto_id(
+        {"type": "config/auth/role/create", "name": "Guest"} | message
+    )
+
+    result = await client.receive_json()
+    assert not result["success"], result
+    assert result["error"]["code"] == "invalid_format"
+    assert await hass.auth.async_get_groups() == groups_before
+
+
+async def test_role_update(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_admin_user: MockUser
+) -> None:
+    """Test updating a role changes its members' permissions."""
+    group = await hass.auth.async_create_group("Guest", {}, icon="mdi:account")
+    member = MockUser(name="Guest user", groups=[group]).add_to_hass(hass)
+    assert member.permissions.check_entity("light.kitchen", "read") is False
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id(
+        {
+            "type": "config/auth/role/update",
+            "role_id": "guest",
+            "name": "Visitor",
+            "policy": {"entities": {"entity_ids": {"light.kitchen": True}}},
+            "icon": None,
+        }
+    )
+
+    result = await client.receive_json()
+    assert result["success"], result
+    assert result["result"]["role"] == {
+        "id": "guest",
+        "name": "Visitor",
+        "icon": None,
+        "description": None,
+        "policy": {"entities": {"entity_ids": {"light.kitchen": True}}},
+        "system_generated": False,
+        "user_count": 1,
+    }
+    assert member.permissions.check_entity("light.kitchen", "read") is True
+
+
+async def test_role_update_invalid_policy(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_admin_user: MockUser
+) -> None:
+    """Test a role can't be updated with an invalid policy."""
+    group = await hass.auth.async_create_group("Guest", GUEST_POLICY)
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id(
+        {
+            "type": "config/auth/role/update",
+            "role_id": "guest",
+            "policy": {"entities": False},
+        }
+    )
+
+    result = await client.receive_json()
+    assert not result["success"], result
+    assert result["error"]["code"] == "invalid_format"
+    assert group.policy == GUEST_POLICY
+
+
+async def test_role_delete(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_admin_user: MockUser
+) -> None:
+    """Test deleting a role takes it off its users."""
+    group = await hass.auth.async_create_group("Guest", {"entities": True})
+    member = MockUser(name="Guest user", groups=[group]).add_to_hass(hass)
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id(
+        {"type": "config/auth/role/delete", "role_id": "guest"}
+    )
+
+    result = await client.receive_json()
+    assert result["success"], result
+    assert await hass.auth.async_get_group("guest") is None
+    assert member.groups == []
+    assert member.permissions.check_entity("light.kitchen", "read") is False
+
+
+@pytest.mark.parametrize(
+    "command", ["config/auth/role/update", "config/auth/role/delete"]
+)
+@pytest.mark.parametrize(
+    ("role_id", "code"),
+    [
+        pytest.param("unknown", "not_found", id="not_found"),
+        pytest.param("system-admin", "cannot_modify_system_generated", id="admin"),
+        pytest.param("system-users", "cannot_modify_system_generated", id="users"),
+        pytest.param(
+            "system-read-only", "cannot_modify_system_generated", id="read_only"
+        ),
+    ],
+)
+async def test_role_modify_errors(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_admin_user: MockUser,
+    command: str,
+    role_id: str,
+    code: str,
+) -> None:
+    """Test unknown and built-in roles can't be updated or deleted."""
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id({"type": command, "role_id": role_id})
+
+    result = await client.receive_json()
+    assert not result["success"], result
+    assert result["error"]["code"] == code
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param({"type": "config/auth/delete"}, id="delete"),
+        pytest.param(
+            {"type": "config/auth/update", "is_active": False}, id="deactivate"
+        ),
+        pytest.param(
+            {"type": "config/auth/update", "group_ids": ["system-users"]},
+            id="remove_admin_group",
+        ),
+    ],
+)
+async def test_last_admin_guard(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_admin_user: MockUser,
+    message: dict[str, Any],
+) -> None:
+    """Test the last active admin can't be removed or lose admin rights."""
+    admin = MockUser(name="Other admin", groups=[hass_admin_user.groups[0]])
+    admin.add_to_hass(hass)
+    client = await hass_ws_client(hass)
+
+    with patch.object(hass.auth, "async_is_last_admin", return_value=True):
+        await client.send_json_auto_id(message | {"user_id": admin.id})
+        result = await client.receive_json()
+
+    assert not result["success"], result
+    assert result["error"]["code"] == "last_admin"
+    assert admin.is_admin
+
+    # The connection user is another admin, so the real check allows it
+    await client.send_json_auto_id(message | {"user_id": admin.id})
+    result = await client.receive_json()
+    assert result["success"], result

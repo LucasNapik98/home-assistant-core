@@ -20,6 +20,7 @@ from homeassistant.util.yaml import Secrets, load_yaml_dict
 
 from .const import (
     CONF_ALLOW_SINGLE_WORD,
+    CONF_REQUIRE_ADMIN,
     CONF_URL_PATH,
     DOMAIN,
     LOVELACE_CONFIG_FILE,
@@ -37,6 +38,11 @@ CONFIG_STORAGE_VERSION = 1
 DASHBOARDS_STORAGE_KEY = f"{DOMAIN}_dashboards"
 DASHBOARDS_STORAGE_VERSION = 1
 _LOGGER = logging.getLogger(__name__)
+
+
+def can_view_dashboard(config: LovelaceConfig) -> bool:
+    """Return if a non-admin user may view a dashboard."""
+    return not (config.config and config.config.get(CONF_REQUIRE_ADMIN))
 
 
 class LovelaceConfig(ABC):
@@ -331,12 +337,13 @@ class DashboardsCollectionWebSocket(collection.DictStorageCollectionWebsocket):
         connection: websocket_api.ActiveConnection,
         msg: dict[str, Any],
     ) -> None:
-        """Send Lovelace UI resources over WebSocket connection."""
+        """Send the dashboards the user may view over WebSocket connection."""
+        is_admin = connection.user.is_admin
         connection.send_result(
             msg["id"],
             [
                 dashboard.config
                 for dashboard in hass.data[LOVELACE_DATA].dashboards.values()
-                if dashboard.config
+                if dashboard.config and (is_admin or can_view_dashboard(dashboard))
             ],
         )

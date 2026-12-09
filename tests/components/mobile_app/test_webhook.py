@@ -1541,3 +1541,29 @@ async def test_webhook_update_sensor_states_invalid_sensor(
             "error": {"code": "invalid_format", "message": ANY},
         }
     }
+
+
+async def test_webhook_render_template_denied_without_full_read(
+    hass: HomeAssistant,
+    hass_admin_user: MockUser,
+    create_registrations: tuple[dict[str, Any], dict[str, Any]],
+    webhook_client: TestClient,
+) -> None:
+    """Test users who can't read every entity can't render templates."""
+    hass.states.async_set("light.secret", "on")
+    hass_admin_user.groups = [
+        await hass.auth.async_create_group(
+            "Restricted", {"entities": {"entity_ids": {"light.kitchen": True}}}
+        )
+    ]
+
+    resp = await webhook_client.post(
+        f"/api/webhook/{create_registrations[1]['webhook_id']}",
+        json={
+            "type": "render_template",
+            "data": {"one": {"template": "{{ states('light.secret') }}"}},
+        },
+    )
+
+    assert resp.status == HTTPStatus.OK
+    assert await resp.json() == {"one": {"error": "Rendering templates is not allowed"}}

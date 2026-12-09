@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, override
 import probatio
 from propcache.api import cached_property
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components.blueprint import CONF_USE_BLUEPRINT
 from homeassistant.components.trace import ATTR_ITEM_ID, ATTR_RUN_ID
 from homeassistant.const import (
@@ -30,6 +31,7 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
+from homeassistant.exceptions import Unauthorized, UnknownUser
 from homeassistant.helpers.entity import ToggleEntity
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
@@ -437,6 +439,18 @@ class ScriptEntity(BaseScriptEntity, RestoreEntity):
 
     async def _service_handler(self, service: ServiceCall) -> ServiceResponse:
         """Execute a service call to script.<script name>."""
+        if service.context.user_id:
+            user = await self.hass.auth.async_get_user(service.context.user_id)
+            if user is None:
+                raise UnknownUser(context=service.context)
+            if not user.is_admin and not user.permissions.check_entity(
+                self.entity_id, POLICY_CONTROL
+            ):
+                raise Unauthorized(
+                    context=service.context,
+                    entity_id=self.entity_id,
+                    permission=POLICY_CONTROL,
+                )
         response = await self._async_start_run(
             variables=service.data, context=service.context, wait=True
         )

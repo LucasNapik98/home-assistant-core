@@ -19,7 +19,7 @@ from .const import (
     LOVELACE_DATA,
     ConfigNotFound,
 )
-from .dashboard import LovelaceConfig
+from .dashboard import LovelaceConfig, can_view_dashboard
 
 if TYPE_CHECKING:
     from .resources import ResourceStorageCollection
@@ -56,6 +56,15 @@ def _handle_errors[_R](
         if config is None:
             connection.send_error(
                 msg["id"], "config_not_found", f"Unknown config specified: {url_path}"
+            )
+            return
+
+        # Not config_not_found: the frontend shows a generated dashboard for that
+        if not connection.user.is_admin and not can_view_dashboard(config):
+            connection.send_error(
+                msg["id"],
+                websocket_api.ERR_UNAUTHORIZED,
+                f"Not allowed to view dashboard: {url_path}",
             )
             return
 
@@ -143,7 +152,8 @@ async def websocket_lovelace_config(
     config: LovelaceConfig,
 ) -> json_fragment:
     """Send Lovelace UI config over WebSocket connection."""
-    return await config.async_json(msg["force"])
+    # Forcing a reload from disk is ignored for non-admins
+    return await config.async_json(msg["force"] and connection.user.is_admin)
 
 
 @websocket_api.require_admin

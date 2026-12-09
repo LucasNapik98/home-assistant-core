@@ -46,6 +46,8 @@ class Group:
     policy: perm_mdl.PolicyType = attr.ib()
     id: str = attr.ib(factory=lambda: uuid.uuid4().hex)
     system_generated: bool = attr.ib(default=False)
+    icon: str | None = attr.ib(default=None)
+    description: str | None = attr.ib(default=None)
 
 
 def _handle_permissions_change(self: User, user_attr: Attribute, new: Any) -> Any:
