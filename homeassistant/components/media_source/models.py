@@ -187,6 +187,8 @@ class MediaSource:
     """Represents a source of media files."""
 
     name: str | None = None
+    # Item identifiers are entity IDs, which need read permission on the entity
+    entity_identifiers: bool = False
 
     def __init__(self, domain: str) -> None:
         """Initialize a media source."""

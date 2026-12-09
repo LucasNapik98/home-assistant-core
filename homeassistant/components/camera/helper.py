@@ -2,13 +2,21 @@
 
 from typing import TYPE_CHECKING
 
+from homeassistant.auth.models import User
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
 from .const import DATA_COMPONENT, DOMAIN, CameraEntityFeature
 
 if TYPE_CHECKING:
     from . import Camera
+
+
+def check_camera_read(user: User, entity_id: str) -> None:
+    """Raise Unauthorized if the user may not read the camera."""
+    if not user.is_admin and not user.permissions.check_entity(entity_id, POLICY_READ):
+        raise Unauthorized(user_id=user.id, entity_id=entity_id, permission=POLICY_READ)
 
 
 def get_camera_from_entity_id(hass: HomeAssistant, entity_id: str) -> Camera:

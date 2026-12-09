@@ -11,8 +11,13 @@ from aiohttp import hdrs, web
 import attr
 import probatio
 
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
-from homeassistant.components.http import KEY_AUTHENTICATED, HomeAssistantView
+from homeassistant.components.http import (
+    KEY_AUTHENTICATED,
+    KEY_HASS_USER,
+    HomeAssistantView,
+)
 from homeassistant.components.stream import OUTPUT_FORMATS, Orientation
 from homeassistant.components.websocket_api import ActiveConnection
 from homeassistant.config_entries import ConfigEntry
@@ -71,6 +76,7 @@ from .entity import (
 from .helper import (
     async_get_stream_image,
     async_stream_endpoint_url,
+    check_camera_read,
     get_camera_from_entity_id,
 )
 from .img_util import TurboJPEGSingleton, scale_jpeg_camera_image
@@ -342,10 +348,9 @@ class CameraView(HomeAssistantView):
                 web.HTTPNotFound if request[KEY_AUTHENTICATED] else web.HTTPUnauthorized
             )
 
-        authenticated = (
-            request[KEY_AUTHENTICATED]
-            or request.query.get("token") in camera.access_tokens
-        )
+        # The access token is only shared through the camera's state
+        has_token = request.query.get("token") in camera.access_tokens
+        authenticated = request[KEY_AUTHENTICATED] or has_token
 
         if not authenticated:
             if hdrs.AUTHORIZATION in request.headers:
@@ -358,6 +363,13 @@ class CameraView(HomeAssistantView):
             # open that re-fetches resources later). Return 403 so it doesn't
             # register as a wrong login and ban the user's own IP.
             raise web.HTTPForbidden
+
+        if not has_token:
+            user = request[KEY_HASS_USER]
+            if not user.is_admin and not user.permissions.check_entity(
+                camera.entity_id, POLICY_READ
+            ):
+                raise web.HTTPForbidden
 
         if not camera.is_on:
             _LOGGER.debug("Camera is off")
@@ -437,6 +449,7 @@ async def ws_camera_capabilities(
 
     Async friendly.
     """
+    check_camera_read(connection.user, msg["entity_id"])
     camera = get_camera_from_entity_id(hass, msg["entity_id"])
     connection.send_result(msg["id"], asdict(camera.camera_capabilities))
 
@@ -456,6 +469,7 @@ async def ws_camera_stream(
 
     Async friendly.
     """
+    check_camera_read(connection.user, msg["entity_id"])
     try:
         entity_id = msg["entity_id"]
         camera = get_camera_from_entity_id(hass, entity_id)
@@ -489,6 +503,7 @@ async def websocket_get_prefs(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Handle request for account info."""
+    check_camera_read(connection.user, msg["entity_id"])
     stream_prefs = await get_dynamic_camera_stream_settings(hass, msg["entity_id"])
     connection.send_result(msg["id"], asdict(stream_prefs))
 

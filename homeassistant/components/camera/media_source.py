@@ -53,6 +53,7 @@ class CameraMediaSource(MediaSource):
     """Provide camera feeds as media sources."""
 
     name: str = "Camera"
+    entity_identifiers = True
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize CameraMediaSource."""
