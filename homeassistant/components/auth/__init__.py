@@ -148,6 +148,8 @@ from homeassistant.auth.models import (
     Credentials,
     User,
 )
+from homeassistant.auth.permissions import entity_permission_check
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.components.http.auth import async_sign_path
@@ -165,6 +167,10 @@ from homeassistant.util.hass_dict import HassKey
 from . import indieauth, login_flow, mfa_setup_flow
 
 DOMAIN = "auth"
+
+# Limits for users that may not read every entity
+RESTRICTED_MAX_LONG_LIVED_TOKEN_LIFESPAN = timedelta(days=90)
+RESTRICTED_MAX_SIGNED_PATH_EXPIRY = timedelta(days=1)
 
 __all__ = [
     "DOMAIN",
@@ -658,7 +664,11 @@ async def websocket_create_long_lived_access_token(
         client_name=msg["client_name"],
         client_icon=msg.get("client_icon"),
         token_type=TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
-        access_token_expiration=timedelta(days=msg["lifespan"]),
+        access_token_expiration=_cap_for_restricted(
+            connection.user,
+            timedelta(days=msg["lifespan"]),
+            RESTRICTED_MAX_LONG_LIVED_TOKEN_LIFESPAN,
+        ),
     )
 
     try:
@@ -793,7 +803,11 @@ def websocket_sign_path(
                 "path": async_sign_path(
                     hass,
                     msg["path"],
-                    timedelta(seconds=msg["expires"]),
+                    _cap_for_restricted(
+                        connection.user,
+                        timedelta(seconds=msg["expires"]),
+                        RESTRICTED_MAX_SIGNED_PATH_EXPIRY,
+                    ),
                 )
             },
         )
@@ -819,5 +833,25 @@ def websocket_refresh_token_set_expiry(
         connection.send_error(msg["id"], "invalid_token_id", "Received invalid token")
         return
 
+    if not msg["enable_expiry"] and _is_restricted(connection.user):
+        connection.send_error(
+            msg["id"],
+            websocket_api.ERR_UNAUTHORIZED,
+            "Not allowed to turn off token expiry",
+        )
+        return
+
     hass.auth.async_set_expiry(refresh_token, enable_expiry=msg["enable_expiry"])
     connection.send_result(msg["id"], {})
+
+
+def _is_restricted(user: User) -> bool:
+    """Return if the user may not read every entity."""
+    return entity_permission_check(user, POLICY_READ) is not None
+
+
+def _cap_for_restricted(user: User, value: timedelta, cap: timedelta) -> timedelta:
+    """Return the value, capped for restricted users."""
+    if _is_restricted(user):
+        return min(value, cap)
+    return value
